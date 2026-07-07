@@ -6,6 +6,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "vm.h"
+#include "vmstats.h"
 
 uint64
 sys_exit(void)
@@ -106,4 +107,119 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+uint64
+sys_hello(void)
+{
+  printf("Hello from the kernel!\n");
+  return 0;
+}
+
+uint64
+sys_getpid2(void)
+{
+  return myproc()->pid;
+}
+
+uint64
+sys_getppid(void)
+{
+  return kgetppid();
+}
+
+uint64
+sys_getnumchild(void)
+{
+  return kgetnumchild();
+}
+
+uint64
+sys_getsyscount(void)
+{
+  return myproc()->total_sys_calls;
+}
+
+uint64
+sys_getchildsyscount()
+{ 
+  int pid;
+  argint(0,&pid);
+  return kgetchildsyscount(pid);
+}
+
+uint64
+sys_getlevel(void)
+{
+  return myproc()->level;
+}
+
+uint64
+sys_getmlfqinfo(void)
+{
+  int pid;
+  uint64 info_addr; // User-space pointer to the struct
+
+  argint(0, &pid);
+  argaddr(1, &info_addr);
+
+  return kgetmlfqinfo(pid, info_addr);
+}
+
+uint64
+sys_getvmstats(void)
+{
+    int pid;
+    uint64 info_addr;
+
+    argint(0,&pid);
+    argaddr(1,&info_addr);
+
+    return kgetvmstats(pid, info_addr); 
+}
+
+uint64
+sys_setdisksched(void)
+{
+  int policy;
+  
+  argint(0, &policy);
+    
+  // policy = 0 -> FCFS
+  // policy = 1 -> SSTF
+  if(policy != 0 && policy != 1)
+    return -1; // Invalid policy
+    
+  disk_sched_policy = policy;
+  return 0;
+}
+
+uint64
+sys_setraid(void)
+{
+  int policy;
+  argint(0, &policy);
+    
+  // policy = 0 -> RAID 0
+  // policy = 1 -> RAID 1
+  // policy = 5 -> RAID 5
+  if(policy != 0 && policy != 1 && policy != 5)
+    return -1; // Invalid policy
+    
+  raid_policy = policy;
+  return 0;
+}
+
+
+uint64
+sys_setdiskfault(void)
+{
+  int disk_num;
+  
+  argint(0, &disk_num);
+
+  failed_disk = disk_num;
+  //"0-4";
+  
+  return 0; 
 }

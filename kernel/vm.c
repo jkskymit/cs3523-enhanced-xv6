@@ -7,6 +7,102 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
+#include "sleeplock.h"
+#include "buf.h"
+
+#define MAX_SWAP_PAGES 1024
+#define SWAP_START_BLOCK 2000
+#define BLOCKS_PER_PAGE (PGSIZE / BSIZE)
+
+struct swap_entry {
+  int in_use;           
+  int pid;              
+  uint64 va;            
+  uint disk_block_start; 
+};
+
+struct {
+  struct spinlock lock;
+  struct swap_entry entries[MAX_SWAP_PAGES];
+} swap_space;
+
+void
+swapinit(void)
+{
+  initlock(&swap_space.lock, "swap_space");
+  for(int i = 0; i < MAX_SWAP_PAGES; i++){
+    swap_space.entries[i].in_use = 0;
+    swap_space.entries[i].disk_block_start = SWAP_START_BLOCK + (i * BLOCKS_PER_PAGE); 
+  }
+}
+
+int
+swap_out(struct proc *p, uint64 va, uint64 pa)
+{
+  acquire(&swap_space.lock);
+  
+  for(int i = 0; i < MAX_SWAP_PAGES; i++){
+    if(swap_space.entries[i].in_use == 0){
+      swap_space.entries[i].in_use = 1;
+      swap_space.entries[i].pid = p->pid;
+      swap_space.entries[i].va = va;
+      
+      uint start_block = swap_space.entries[i].disk_block_start;
+      release(&swap_space.lock); 
+      
+      for(int j = 0; j < BLOCKS_PER_PAGE; j++) {
+        raid_bwrite(start_block + j, (uchar*)(pa + (j * BSIZE)));
+      }
+  
+      p->pages_swapped_out++;
+      return 0;
+    }
+  }
+  
+  release(&swap_space.lock);
+  panic("swap_out: out of swap space!"); 
+  return -1;
+}
+
+int
+swap_in(struct proc *p, uint64 va, uint64 pa)
+{
+  acquire(&swap_space.lock);
+  
+  for(int i = 0; i < MAX_SWAP_PAGES; i++){
+    if(swap_space.entries[i].in_use == 1 && 
+       swap_space.entries[i].pid == p->pid && 
+       swap_space.entries[i].va == va){
+      
+      uint start_block = swap_space.entries[i].disk_block_start;
+      swap_space.entries[i].in_use = 0; 
+      release(&swap_space.lock);
+      
+      for(int j = 0; j < BLOCKS_PER_PAGE; j++) {
+        raid_bread(start_block + j, (uchar*)(pa + (j * BSIZE)));
+      }
+      
+      p->pages_swapped_in++;
+      return 0;
+    }
+  }
+  
+  release(&swap_space.lock);
+  return -1; 
+}
+
+void
+clear_pte_valid(pagetable_t pagetable, uint64 va)
+{
+  pte_t *pte;
+  pte = walk(pagetable, va, 0); 
+  if(pte == 0)
+    panic("clear_pte_valid: pte missing");
+  
+  *pte &= ~PTE_V; // Clear the valid bit
+}
+
+
 
 /*
  * the kernel's page table.
@@ -148,23 +244,24 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   uint64 a, last;
   pte_t *pte;
 
-  if((va % PGSIZE) != 0)
-    panic("mappages: va not aligned");
-
-  if((size % PGSIZE) != 0)
-    panic("mappages: size not aligned");
-
   if(size == 0)
     panic("mappages: size");
   
-  a = va;
-  last = va + size - PGSIZE;
+  a = PGROUNDDOWN(va);
+  last = PGROUNDDOWN(va + size - 1);
   for(;;){
     if((pte = walk(pagetable, a, 1)) == 0)
       return -1;
-    if(*pte & PTE_V)
-      panic("mappages: remap");
-    *pte = PA2PTE(pa) | perm | PTE_V;
+
+    if(*pte & (PTE_V | PTE_S))
+      panic("remap");
+    
+    if(perm & PTE_S){
+      *pte = perm; 
+    } else {
+      *pte = PA2PTE(pa) | perm | PTE_V;
+    }
+
     if(a == last)
       break;
     a += PGSIZE;
@@ -173,8 +270,6 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   return 0;
 }
 
-// create an empty user page table.
-// returns 0 if out of memory.
 pagetable_t
 uvmcreate()
 {
@@ -189,23 +284,29 @@ uvmcreate()
 // Remove npages of mappings starting from va. va must be
 // page-aligned. It's OK if the mappings don't exist.
 // Optionally free the physical memory.
+
 void
 uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 {
   uint64 a;
   pte_t *pte;
+  struct proc *p = myproc();
 
   if((va % PGSIZE) != 0)
-    panic("uvmunmap: not aligned");
+  panic("uvmunmap: not aligned");
 
   for(a = va; a < va + npages*PGSIZE; a += PGSIZE){
-    if((pte = walk(pagetable, a, 0)) == 0) // leaf page table entry allocated?
-      continue;   
-    if((*pte & PTE_V) == 0)  // has physical page been allocated?
-      continue;
-    if(do_free){
-      uint64 pa = PTE2PA(*pte);
-      kfree((void*)pa);
+    if((pte = walk(pagetable, a, 0)) == 0)
+      continue; 
+
+    if((*pte & PTE_V)){
+      if(do_free){
+        uint64 pa = PTE2PA(*pte);
+        kfree((void*)pa);
+      }
+    } 
+    else if((*pte & PTE_S)){
+      swap_free_entry(p->pid, a);
     }
     *pte = 0;
   }
@@ -234,6 +335,12 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
       kfree(mem);
       uvmdealloc(pagetable, a, oldsz);
       return 0;
+    }
+
+    struct proc *p = myproc();
+    if (p != 0) {
+      set_frame_user_metadata((uint64)mem, p, a);
+      p->resident_pages++;
     }
   }
   return newsz;
@@ -293,27 +400,143 @@ uvmfree(pagetable_t pagetable, uint64 sz)
 // physical memory.
 // returns 0 on success, -1 on failure.
 // frees any allocated pages on failure.
+// int
+// uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
+// {
+//   pte_t *pte;
+//   uint64 pa, i;
+//   uint flags;
+//   char *mem;
+
+//   for(i = 0; i < sz; i += PGSIZE){
+//     if((pte = walk(old, i, 0)) == 0)
+//       continue;   // page table entry hasn't been allocated
+//     if((*pte & PTE_V) == 0)
+//       continue;   // physical page hasn't been allocated
+//     pa = PTE2PA(*pte);
+//     flags = PTE_FLAGS(*pte);
+//     if((mem = kalloc()) == 0)
+//       goto err;
+//     memmove(mem, (char*)pa, PGSIZE);
+//     if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
+//       kfree(mem);
+//       goto err;
+//     }
+//   }
+//   return 0;
+
+//  err:
+//   uvmunmap(new, 0, i / PGSIZE, 1);
+//   return -1;
+// }
+
+// mark a PTE invalid for user access.
+// used by exec for the user stack guard page.
+
+// Change return type to int to allow error reporting
 int
-uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
+copy_swap_slot(int old_pid, int new_pid, uint64 va)
+{
+  uint old_start = 0, new_start = 0;
+  
+  // 1. Fix the stack overflow by allocating the buffer dynamically
+  char *buffer = kalloc();
+  if(buffer == 0) {
+    return -1; // Out of physical memory
+  }
+
+  acquire(&swap_space.lock);
+  
+  // 2. Find the old entry FIRST
+  for(int i = 0; i < MAX_SWAP_PAGES; i++){
+    if(swap_space.entries[i].in_use && 
+       swap_space.entries[i].pid == old_pid && 
+       swap_space.entries[i].va == va){
+      old_start = swap_space.entries[i].disk_block_start;
+      break;
+    }
+  }
+
+  // 3. If we can't find the old entry, abort cleanly before modifying state
+  if(old_start == 0){
+    release(&swap_space.lock);
+    kfree(buffer);
+    return -1; 
+  }
+
+  // 4. Claim the new entry
+  for(int i = 0; i < MAX_SWAP_PAGES; i++){
+    if(swap_space.entries[i].in_use == 0){
+      swap_space.entries[i].in_use = 1;
+      swap_space.entries[i].pid = new_pid;
+      swap_space.entries[i].va = va;
+      new_start = swap_space.entries[i].disk_block_start;
+      break;
+    }
+  }
+  
+  release(&swap_space.lock);
+
+  // 5. If swap space is full, abort cleanly without panicking
+  if(new_start == 0) {
+    kfree(buffer);
+    return -1; 
+  }
+
+  // Perform the disk reads and writes
+  for(int j = 0; j < BLOCKS_PER_PAGE; j++){
+    raid_bread(old_start + j, (uchar*)buffer);
+    raid_bwrite(new_start + j, (uchar*)buffer);
+  }
+
+  // Clean up
+  kfree(buffer);
+  return 0; // Success
+}
+
+int
+uvmcopy(pagetable_t old, pagetable_t new, uint64 sz, struct proc *child_proc)
 {
   pte_t *pte;
   uint64 pa, i;
   uint flags;
   char *mem;
+  struct proc *parent_proc = myproc();
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
-      continue;   // page table entry hasn't been allocated
-    if((*pte & PTE_V) == 0)
-      continue;   // physical page hasn't been allocated
-    pa = PTE2PA(*pte);
-    flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
-      goto err;
+      continue; 
+
+    if((*pte & PTE_V)){
+      pa = PTE2PA(*pte);
+      flags = PTE_FLAGS(*pte);
+      
+      if((mem = kalloc()) == 0)
+        goto err;
+        
+      memmove(mem, (char*)pa, PGSIZE);
+      
+      if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
+        kfree(mem);
+        goto err;
+      }
+
+      set_frame_user_metadata((uint64)mem, child_proc, i);
+      
+      child_proc->resident_pages++;
+    } 
+    
+    else if((*pte & PTE_S)){
+      flags = PTE_FLAGS(*pte);
+      
+      if(copy_swap_slot(parent_proc->pid, child_proc->pid, i))
+        goto err;
+      
+      if(mappages(new, i, PGSIZE, 0, flags) != 0)
+        goto err;
+
+      
+      child_proc->pages_swapped_out++; 
     }
   }
   return 0;
@@ -323,8 +546,6 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   return -1;
 }
 
-// mark a PTE invalid for user access.
-// used by exec for the user stack guard page.
 void
 uvmclear(pagetable_t pagetable, uint64 va)
 {
@@ -449,27 +670,77 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 // that was lazily allocated in sys_sbrk().
 // returns 0 if va is invalid or already mapped, or if
 // out of physical memory, and physical address if successful.
+// uint64
+// vmfault(pagetable_t pagetable, uint64 va, int read)
+// {
+//   uint64 mem;
+//   struct proc *p = myproc();
+
+//   if (va >= p->sz)
+//     return 0;
+//   va = PGROUNDDOWN(va);
+//   if(ismapped(pagetable, va)) {
+//     return 0;
+//   }
+//   mem = (uint64) kalloc();
+//   if(mem == 0)
+//     return 0;
+//   memset((void *) mem, 0, PGSIZE);
+//   if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
+//     kfree((void *)mem);
+//     return 0;
+//   }
+//   return mem;
+// }
+
 uint64
 vmfault(pagetable_t pagetable, uint64 va, int read)
 {
-  uint64 mem;
+  char *mem;
   struct proc *p = myproc();
+  pte_t *pte;
 
   if (va >= p->sz)
     return 0;
-  va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
+
+  if (va < p->trapframe->sp && va >= (p->trapframe->sp - PGSIZE))
     return 0;
-  }
-  mem = (uint64) kalloc();
+
+  uint64 va_aligned = PGROUNDDOWN(va);
+
+  pte = walk(pagetable, va_aligned, 0);
+
+  if(pte != 0 && (*pte & PTE_V))
+    return va_aligned; 
+
+  mem = kalloc();
   if(mem == 0)
     return 0;
-  memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
-    kfree((void *)mem);
-    return 0;
+
+  if (pte != 0 && (*pte & PTE_S)) {
+    if (swap_in(p, va_aligned, (uint64)mem) != 0) {
+      kfree(mem);
+      return 0;
+    }
+    
+    *pte = PA2PTE((uint64)mem) | PTE_V | PTE_U | PTE_R | PTE_W;
+    
+  } else {
+    memset(mem, 0, PGSIZE);
+    
+    if (mappages(pagetable, va_aligned, PGSIZE, (uint64)mem, PTE_W|PTE_U|PTE_R) != 0) {
+      kfree(mem);
+      return 0;
+    }
   }
-  return mem;
+  
+  set_frame_user_metadata((uint64)mem, p, va_aligned);
+  
+  acquire(&p->lock);
+  p->resident_pages++;
+  release(&p->lock);
+
+  return va_aligned;
 }
 
 int
@@ -484,3 +755,18 @@ ismapped(pagetable_t pagetable, uint64 va)
   }
   return 0;
 }
+
+void
+swap_free_entry(int pid, uint64 va)
+{
+  acquire(&swap_space.lock);
+  for(int i = 0; i < MAX_SWAP_PAGES; i++){
+    if(swap_space.entries[i].in_use && 
+       swap_space.entries[i].pid == pid && 
+       swap_space.entries[i].va == va){
+      swap_space.entries[i].in_use = 0;
+    }
+  }
+  release(&swap_space.lock);
+}
+

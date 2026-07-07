@@ -65,13 +65,16 @@ usertrap(void)
     // so enable only now that we're done with those registers.
     intr_on();
 
+    p->syscalls_current_slice++;
     syscall();
   } else if((which_dev = devintr()) != 0){
-    // ok
-  } else if((r_scause() == 15 || r_scause() == 13) &&
-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
-    // page fault on lazily-allocated page
-  } else {
+  } else if(r_scause() == 12 || r_scause() == 13 || r_scause() == 15) {
+    p->page_faults++;
+      if(vmfault(p->pagetable, r_stval(), 0) == 0) {
+          p->killed = 1;
+      }
+  }
+  else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
     setkilled(p);
@@ -81,9 +84,35 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
-    yield();
+  if(which_dev == 2 && myproc() != 0 && myproc()->state == RUNNING) { // a timer tick has just happened while a user program was actively running(m)
+    struct proc *p = myproc();
+    
+    p->ticks_current_level++;
+    p->total_ticks[p->level]++;
 
+    int quantum = 0;
+    if(p->level == 0) quantum = 2;
+    else if(p->level == 1) quantum = 4;
+    else if(p->level == 2) quantum = 8;
+    else if(p->level == 3) quantum = 16;
+
+    // 3. Check if time slice is exhausted
+    if(p->ticks_current_level >= quantum) {
+      
+      if(p->syscalls_current_slice < p->ticks_current_level) {
+        if(p->level < 3) {
+          p->level++;
+        }
+      }
+      // If syscalls >= ticks, it is interactive.
+
+      // 5. Reset slice counters
+      p->ticks_current_level = 0;
+      p->syscalls_current_slice = 0;
+
+      yield();
+    }
+  }
   prepare_return();
 
   // the user page table to switch to, for trampoline.S
@@ -152,8 +181,33 @@ kerneltrap()
   }
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2 && myproc() != 0)
-    yield();
+  if(which_dev == 2 && myproc() != 0 && myproc()->state == RUNNING) {
+    struct proc *p = myproc();
+    
+    p->ticks_current_level++;
+    p->total_ticks[p->level]++;
+
+    int quantum = 0;
+    if(p->level == 0) quantum = 2;
+    else if(p->level == 1) quantum = 4;
+    else if(p->level == 2) quantum = 8;
+    else if(p->level == 3) quantum = 16;
+
+    if(p->ticks_current_level >= quantum) {
+    
+      if(p->syscalls_current_slice < p->ticks_current_level) {
+        if(p->level < 3) {
+          p->level++;
+        }
+      }
+      // If syscalls >= ticks, it is interactive.
+
+      p->ticks_current_level = 0;
+      p->syscalls_current_slice = 0;
+
+      yield();
+    }
+  }
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
@@ -168,6 +222,9 @@ clockintr()
     acquire(&tickslock);
     ticks++;
     wakeup(&ticks);
+    if (ticks % 128 == 0) {
+      global_boost(); 
+    }
     release(&tickslock);
   }
 

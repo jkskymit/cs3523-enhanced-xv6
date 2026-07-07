@@ -5,6 +5,13 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "vmstats.h"
+
+struct {
+  struct spinlock lock;
+  struct proc *head[4];
+  struct proc *tail[4];
+} mlfq;
 
 struct cpu cpus[NCPU];
 
@@ -51,6 +58,7 @@ procinit(void)
   
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  initlock(&mlfq.lock, "mlfq");
   for(p = proc; p < &proc[NPROC]; p++) {
       initlock(&p->lock, "proc");
       p->state = UNUSED;
@@ -146,6 +154,24 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  p->level = 0;
+  p->ticks_current_level = 0;
+  p->syscalls_current_slice = 0;
+  p->times_scheduled = 0;
+  p->total_ticks[0] = 0;
+  p->total_ticks[1] = 0;
+  p->total_ticks[2] = 0;
+  p->total_ticks[3] = 0;
+  p->next = 0; 
+  p->page_faults = 0;
+  p->pages_evicted = 0;
+  p->pages_swapped_in = 0;
+  p->pages_swapped_out = 0;
+  p->resident_pages = 0;
+  p->disk_reads = 0;
+  p->disk_writes = 0;
+  p->total_disk_latency = 0;
+  p->total_disk_requests = 0;
   return p;
 }
 
@@ -169,6 +195,23 @@ freeproc(struct proc *p)
   p->killed = 0;
   p->xstate = 0;
   p->state = UNUSED;
+  p->level = 0;
+  p->disk_reads = 0;
+  p->disk_writes = 0;
+  p->page_faults = 0;
+  p->pages_evicted = 0;
+  p->pages_swapped_in = 0;
+  p->resident_pages = 0;
+  p->syscalls_current_slice = 0;
+  p->ticks_current_level = 0;
+  p->total_disk_latency = 0;
+  p->times_scheduled = 0;
+  p->total_disk_requests = 0;
+  p->total_sys_calls = 0;
+  p->total_ticks[0] = 0;
+  p->total_ticks[1] = 0;
+  p->total_ticks[2] = 0;
+  p->total_ticks[3] = 0;
 }
 
 // Create a user page table for a given process, with no user memory,
@@ -228,6 +271,8 @@ userinit(void)
 
   p->state = RUNNABLE;
 
+  enqueue(p,p->level);
+
   release(&p->lock);
 }
 
@@ -269,7 +314,7 @@ kfork(void)
   }
 
   // Copy user memory from parent to child.
-  if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){
+  if(uvmcopy(p->pagetable, np->pagetable, p->sz,np) < 0){
     freeproc(np);
     release(&np->lock);
     return -1;
@@ -300,6 +345,7 @@ kfork(void)
 
   acquire(&np->lock);
   np->state = RUNNABLE;
+  enqueue(np,np->level);
   release(&np->lock);
 
   return pid;
@@ -414,6 +460,114 @@ kwait(uint64 addr)
   }
 }
 
+// Add a process to the back of the queue at the specified level
+void
+enqueue(struct proc *p, int level)
+{
+  acquire(&mlfq.lock);
+  p->next = 0;
+  if(mlfq.head[level] == 0){
+    mlfq.head[level] = p;
+    mlfq.tail[level] = p;
+  } else {
+    mlfq.tail[level]->next = p;
+    mlfq.tail[level] = p;
+  }
+  release(&mlfq.lock);
+}
+
+// Remove and return a process from the front of the queue at the specified level
+struct proc*
+dequeue(int level)
+{
+  acquire(&mlfq.lock);
+  struct proc *p = mlfq.head[level];
+  if(p != 0){
+    mlfq.head[level] = p->next;
+    if(mlfq.head[level] == 0) {
+      mlfq.tail[level] = 0;
+    }
+  }
+  release(&mlfq.lock);
+  return p;
+}
+
+void
+global_boost(void)
+{
+  acquire(&mlfq.lock);
+  
+  // Move everything from levels 1, 2, and 3 to level 0
+  for(int i = 1; i < 4; i++) {
+    while(mlfq.head[i] != 0) {
+      // Pop from level i
+      struct proc *p = mlfq.head[i];
+      mlfq.head[i] = p->next;
+      if(mlfq.head[i] == 0) mlfq.tail[i] = 0;
+      
+      // Reset process stats safely
+      acquire(&p->lock);
+      p->level = 0;
+      p->ticks_current_level = 0;
+      p->syscalls_current_slice = 0;
+      release(&p->lock);
+      
+      // Push to back of level 0
+      p->next = 0;
+      if(mlfq.head[0] == 0) {
+        mlfq.head[0] = p;
+        mlfq.tail[0] = p;
+      } else {
+        mlfq.tail[0]->next = p;
+        mlfq.tail[0] = p;
+      }
+    }
+  }
+  release(&mlfq.lock);
+}
+
+void
+scheduler(void)
+{
+  struct cpu *c = mycpu();
+  c->proc = 0;
+
+  for(;;){
+    intr_on();
+    intr_off();
+
+    struct proc *p = 0;
+    int found = 0;
+
+    // Pop from the highest priority non-empty queue
+    for(int i = 0; i < 4; i++) {
+      p = dequeue(i);
+      if(p != 0) {
+        break; // Found a process!
+      }
+    }
+
+    if(p != 0) {
+      acquire(&p->lock);
+      if(p->state == RUNNABLE) {
+        p->times_scheduled++; 
+        
+        p->state = RUNNING;
+        c->proc = p;
+        swtch(&c->context, &p->context);
+
+        // Process is done running for now.
+        c->proc = 0;
+        found = 1;
+      }
+      release(&p->lock);
+    }
+
+    if(found == 0) {
+      asm volatile("wfi");
+    }
+  }
+}
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -421,46 +575,46 @@ kwait(uint64 addr)
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
-void
-scheduler(void)
-{
-  struct proc *p;
-  struct cpu *c = mycpu();
+// void
+// scheduler(void)
+// {
+//   struct proc *p;
+//   struct cpu *c = mycpu();
 
-  c->proc = 0;
-  for(;;){
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
-    intr_on();
-    intr_off();
+//   c->proc = 0;
+//   for(;;){
+//     // The most recent process to run may have had interrupts
+//     // turned off; enable them to avoid a deadlock if all
+//     // processes are waiting. Then turn them back off
+//     // to avoid a possible race between an interrupt
+//     // and wfi.
+//     intr_on();
+//     intr_off();
 
-    int found = 0;
-    for(p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-      if(p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
+//     int found = 0;
+//     for(p = proc; p < &proc[NPROC]; p++) {
+//       acquire(&p->lock);
+//       if(p->state == RUNNABLE) {
+//         // Switch to chosen process.  It is the process's job
+//         // to release its lock and then reacquire it
+//         // before jumping back to us.
+//         p->state = RUNNING;
+//         c->proc = p;
+//         swtch(&c->context, &p->context);
 
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
-      }
-      release(&p->lock);
-    }
-    if(found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
-      asm volatile("wfi");
-    }
-  }
-}
+//         // Process is done running for now.
+//         // It should have changed its p->state before coming back.
+//         c->proc = 0;
+//         found = 1;
+//       }
+//       release(&p->lock);
+//     }
+//     if(found == 0) {
+//       // nothing to run; stop running on this core until an interrupt.
+//       asm volatile("wfi");
+//     }
+//   }
+// }
 
 // Switch to scheduler.  Must hold only p->lock
 // and have changed proc->state. Saves and restores
@@ -496,6 +650,7 @@ yield(void)
   struct proc *p = myproc();
   acquire(&p->lock);
   p->state = RUNNABLE;
+  enqueue(p,p->level);
   sched();
   release(&p->lock);
 }
@@ -580,6 +735,7 @@ wakeup(void *chan)
       acquire(&p->lock);
       if(p->state == SLEEPING && p->chan == chan) {
         p->state = RUNNABLE;
+        enqueue(p,p->level);
       }
       release(&p->lock);
     }
@@ -601,6 +757,7 @@ kkill(int pid)
       if(p->state == SLEEPING){
         // Wake process from sleep().
         p->state = RUNNABLE;
+        enqueue(p,p->level);
       }
       release(&p->lock);
       return 0;
@@ -686,5 +843,153 @@ procdump(void)
       state = "???";
     printf("%d %s %s", p->pid, state, p->name);
     printf("\n");
+  }
+}
+
+int
+kgetppid()
+{ 
+  int ppid;
+  struct proc* p = myproc();
+
+  if(p->pid==1) return -1; // init process
+
+  acquire(&wait_lock);
+  struct proc * parent = p->parent;
+  ppid = parent->pid;
+  release(&wait_lock);
+
+  return ppid;
+}
+
+int kgetnumchild()
+{
+  int numchild = 0;
+  struct proc* p = myproc();
+  acquire(&wait_lock);
+  struct proc* cp;
+  for(cp = proc;cp < &proc[NPROC] ;cp++){
+    acquire(&cp->lock);
+    if(cp->parent==p && (cp->state==RUNNABLE || cp->state==RUNNING || cp->state==SLEEPING))
+    {
+      numchild++;
+    }
+    release(&cp->lock);
+  }
+  release(&wait_lock);
+
+  return numchild;
+}
+
+int 
+kgetchildsyscount(int pid)
+{ 
+  int childsyscount = -1;
+  struct proc * p = myproc();
+  struct proc * cp;
+  acquire(&wait_lock);
+  for(cp = proc;cp<&proc[NPROC];cp++)
+  { 
+    acquire(&cp->lock);
+    if(cp->pid==pid && cp->parent==p )
+    {
+      childsyscount = cp->total_sys_calls;
+    }
+    release(&cp->lock);
+  }
+  release(&wait_lock);
+  return childsyscount;
+}
+
+int
+kgetmlfqinfo(int pid, uint64 info_addr)
+{
+  struct proc *p;
+  struct mlfqinfo info; 
+  int found = 0;
+
+  for(p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->pid == pid && p->state != UNUSED){
+      info.level = p->level;
+      info.ticks[0] = p->total_ticks[0];
+      info.ticks[1] = p->total_ticks[1];
+      info.ticks[2] = p->total_ticks[2];
+      info.ticks[3] = p->total_ticks[3];
+      info.times_scheduled = p->times_scheduled;
+      
+      info.total_syscalls = p->total_sys_calls; 
+      
+      found = 1;
+      release(&p->lock);
+      break;
+    }
+    release(&p->lock);
+  }
+
+  if(found){
+    struct proc *curproc = myproc(); 
+  
+    if(copyout(curproc->pagetable, info_addr, (char *)&info, sizeof(info)) < 0) {
+      return -1;
+    }
+    return 0; 
+  }
+  
+  return -1; // PID invalid or process not found
+}
+
+
+int
+kgetvmstats(int pid, uint64 infoptr)
+{
+    struct proc *p;
+    struct vmstats stats;
+    struct proc *my_p = myproc();
+
+    for(p = proc; p < &proc[NPROC]; p++){
+        
+        acquire(&p->lock);
+        
+        if(p->pid == pid && p->state != UNUSED){
+            stats.page_faults = p->page_faults;
+            stats.pages_evicted = p->pages_evicted;
+            stats.pages_swapped_in = p->pages_swapped_in;
+            stats.pages_swapped_out = p->pages_swapped_out;
+            stats.resident_pages = p->resident_pages;
+            if (p->total_disk_requests > 0) {
+              stats.avg_disk_latency = p->total_disk_latency / p->total_disk_requests;
+            } else {
+              stats.avg_disk_latency = 0;
+            }
+            stats.disk_reads = p->disk_reads;
+            stats.disk_writes = p->disk_writes;
+            release(&p->lock); 
+
+            if(copyout(my_p->pagetable, infoptr, (char *)&stats, sizeof(stats)) < 0)
+                return -1;
+
+            return 0; 
+        }
+        release(&p->lock); 
+    }
+    
+    return -1; 
+}
+
+// Add latency to a specific process based on its PID
+void
+update_disk_latency(int pid, uint latency)
+{
+  struct proc *p;
+  // Loop through the hidden proc array safely
+  for(p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if(p->pid == pid) {
+      p->total_disk_latency += latency;
+      release(&p->lock);
+      return; 
+    }
+    release(&p->lock);
   }
 }

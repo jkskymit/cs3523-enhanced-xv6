@@ -8,5 +8,10 @@ struct buf {
   struct buf *prev; // LRU cache list
   struct buf *next;
   uchar data[BSIZE];
+
+  struct buf* qnext;// pointer to link disk queue
+  int write; 
+  int priority;
+  int pid;
 };
 

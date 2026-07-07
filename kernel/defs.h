@@ -9,6 +9,11 @@ struct sleeplock;
 struct stat;
 struct superblock;
 
+extern int disk_sched_policy;
+extern int current_block;
+extern int raid_policy;
+extern int failed_disk;
+
 // bio.c
 void            binit(void);
 struct buf*     bread(uint, uint);
@@ -16,6 +21,8 @@ void            brelse(struct buf*);
 void            bwrite(struct buf*);
 void            bpin(struct buf*);
 void            bunpin(struct buf*);
+void            raid_bwrite(uint, uchar*);
+void            raid_bread(uint, uchar*);
 
 // console.c
 void            consoleinit(void);
@@ -59,6 +66,7 @@ void            ireclaim(int);
 void*           kalloc(void);
 void            kfree(void *);
 void            kinit(void);
+void            set_frame_user_metadata(uint64, struct proc*, uint64);
 
 // log.c
 void            initlog(int, struct superblock*);
@@ -101,6 +109,15 @@ void            yield(void);
 int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
 int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
+int             kgetppid(void);
+int             kgetnumchild(void);
+int             kgetchildsyscount(int);
+void            global_boost(void);
+int             kgetmlfqinfo(int, uint64);
+void            enqueue(struct proc *, int);
+struct proc *   dequeue(int);
+int             kgetvmstats(int, uint64);
+void            update_disk_latency(int, uint);
 
 // swtch.S
 void            swtch(struct context*, struct context*);
@@ -158,7 +175,7 @@ int             mappages(pagetable_t, uint64, uint64, uint64, int);
 pagetable_t     uvmcreate(void);
 uint64          uvmalloc(pagetable_t, uint64, uint64, int);
 uint64          uvmdealloc(pagetable_t, uint64, uint64);
-int             uvmcopy(pagetable_t, pagetable_t, uint64);
+int             uvmcopy(pagetable_t, pagetable_t, uint64,struct proc*);
 void            uvmfree(pagetable_t, uint64);
 void            uvmunmap(pagetable_t, uint64, uint64, int);
 void            uvmclear(pagetable_t, uint64);
@@ -169,6 +186,14 @@ int             copyin(pagetable_t, char *, uint64, uint64);
 int             copyinstr(pagetable_t, char *, uint64, uint64);
 int             ismapped(pagetable_t, uint64);
 uint64          vmfault(pagetable_t, uint64, int);
+void            swapinit(void );
+int             swap_out(struct proc*, uint64, uint64);
+int             swap_in(struct proc*, uint64, uint64,int);
+void            clear_pte_valid(pagetable_t, uint64);
+int             pa_to_index(uint64);
+void            set_frame_user_metadata(uint64, struct proc*, uint64);
+void*           evict_page(void);
+void            swap_free_entry(int, uint64);
 
 // plic.c
 void            plicinit(void);
@@ -180,6 +205,7 @@ void            plic_complete(int);
 void            virtio_disk_init(void);
 void            virtio_disk_rw(struct buf *, int);
 void            virtio_disk_intr(void);
+
 
 // number of elements in fixed-size array
 #define NELEM(x) (sizeof(x)/sizeof((x)[0]))
